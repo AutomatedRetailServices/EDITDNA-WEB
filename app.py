@@ -6,6 +6,8 @@ from pydantic import BaseModel
 import redis
 from rq import Queue
 
+from benchmark_routes import create_router as create_benchmark_router
+
 # -------------------------------------------------
 # Redis / RQ setup
 # -------------------------------------------------
@@ -22,6 +24,7 @@ redis_conn = redis.from_url(REDIS_URL)
 queue = Queue(QUEUE_NAME, connection=redis_conn)
 
 app = FastAPI(title="EditDNA Web API")
+app.include_router(create_benchmark_router(queue))
 
 
 # -------------------------------------------------
