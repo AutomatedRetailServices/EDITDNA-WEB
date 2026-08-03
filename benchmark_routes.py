@@ -19,6 +19,12 @@ from rq.job import Job
 
 JOB_ID_RE = re.compile(r"benchmark-[0-9a-f]{32}")
 SAFE_S3_KEY_RE = re.compile(r"^[A-Za-z0-9._/ -]+$")
+_COMPARE_AND_DELETE = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+  return redis.call('del', KEYS[1])
+end
+return 0
+"""
 
 
 def _env_int(name: str, default: int, minimum: int = 0) -> int:
@@ -49,6 +55,12 @@ def _safe_s3_key(value: str) -> str:
     if not SAFE_S3_KEY_RE.fullmatch(value):
         raise ValueError("Unsafe S3 key")
     return value
+
+
+def _delete_lock_if_matches(connection, lock_key: str, expected_id: str) -> bool:
+    """Delete a stale lock only when it still contains the inspected job ID."""
+    deleted = connection.eval(_COMPARE_AND_DELETE, 1, lock_key, expected_id)
+    return bool(deleted)
 
 
 def require_internal_key(x_internal_api_key: str | None = Header(default=None)) -> None:
@@ -126,7 +138,7 @@ def create_router(queue) -> APIRouter:
             existing = queue.fetch_job(existing_id)
             if existing is not None and _status_value(existing) in {"queued", "started", "deferred", "scheduled"}:
                 return {"job_id": existing.id, "status": "queued", "duplicate": True}
-            connection.delete(lock_key)
+            _delete_lock_if_matches(connection, lock_key, existing_id)
 
         job_id = f"benchmark-{uuid4().hex}"
         duplicate_ttl = _env_int("BENCHMARK_DUPLICATE_TTL", 86400, minimum=1)
@@ -142,32 +154,37 @@ def create_router(queue) -> APIRouter:
         required_retries = attempts - 1
         configured_retries = _env_int("BENCHMARK_RQ_MAX_RETRIES", required_retries)
         if configured_retries < required_retries:
-            connection.delete(lock_key)
+            _delete_lock_if_matches(connection, lock_key, job_id)
             raise HTTPException(status_code=500, detail="Invalid benchmark retry configuration")
+
+        enqueue_kwargs = {
+            "job_id": job_id,
+            "meta": {
+                "stage": "queued",
+                "preflight_passed": None,
+                "total_sessions": 0,
+                "processed_sessions": 0,
+                "successful_sessions": 0,
+                "failed_sessions": 0,
+                "unresolved_sessions": 0,
+                "errors_count": 0,
+            },
+            "job_timeout": _env_int("BENCHMARK_JOB_TIMEOUT", 86400, minimum=1),
+            "result_ttl": _env_int("RESULT_TTL", 86400),
+            "failure_ttl": _env_int("FAILURE_TTL", 86400),
+        }
+        if configured_retries > 0:
+            enqueue_kwargs["retry"] = Retry(max=configured_retries, interval=30)
 
         try:
             job = queue.enqueue(
                 "tasks.job_benchmark",
                 job_id,
                 payload,
-                job_id=job_id,
-                meta={
-                    "stage": "queued",
-                    "preflight_passed": None,
-                    "total_sessions": 0,
-                    "processed_sessions": 0,
-                    "successful_sessions": 0,
-                    "failed_sessions": 0,
-                    "unresolved_sessions": 0,
-                    "errors_count": 0,
-                },
-                job_timeout=_env_int("BENCHMARK_JOB_TIMEOUT", 86400, minimum=1),
-                result_ttl=_env_int("RESULT_TTL", 86400),
-                failure_ttl=_env_int("FAILURE_TTL", 86400),
-                retry=Retry(max=configured_retries, interval=30),
+                **enqueue_kwargs,
             )
         except Exception:
-            connection.delete(lock_key)
+            _delete_lock_if_matches(connection, lock_key, job_id)
             raise
 
         return {"job_id": job.id, "status": "queued", "duplicate": False}
