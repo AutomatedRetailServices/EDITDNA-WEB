@@ -11,6 +11,7 @@ from benchmark_routes import create_router
 class FakeConnection:
     def __init__(self):
         self.values = {}
+        self.before_eval = None
 
     def get(self, key):
         return self.values.get(key)
@@ -23,6 +24,17 @@ class FakeConnection:
 
     def delete(self, key):
         self.values.pop(key, None)
+
+    def eval(self, script, numkeys, key, expected):
+        if self.before_eval:
+            callback, self.before_eval = self.before_eval, None
+            callback(self, key)
+        current = self.values.get(key)
+        current = current.decode() if isinstance(current, bytes) else current
+        if current == expected:
+            self.values.pop(key, None)
+            return 1
+        return 0
 
 
 class FakeJob:
@@ -98,6 +110,37 @@ class BenchmarkRouteTests(unittest.TestCase):
         self.assertEqual(self.queue.last_enqueue[0], "tasks.job_benchmark")
         self.assertEqual(self.queue.last_enqueue[1][0], payload["job_id"])
         self.assertEqual(self.queue.last_enqueue[1][1]["mode"], "inventory_only")
+
+    def test_single_attempt_omits_retry_argument(self):
+        with patch.dict(
+            os.environ,
+            {"BENCHMARK_SESSION_MAX_ATTEMPTS": "1", "BENCHMARK_RQ_MAX_RETRIES": "0"},
+            clear=False,
+        ):
+            response = self.client.post("/benchmark/run", json=self.body, headers=self.headers)
+        self.assertEqual(response.status_code, 202)
+        self.assertNotIn("retry", self.queue.last_enqueue[2])
+
+    def test_compare_delete_does_not_remove_replaced_lock(self):
+        stale_id = "benchmark-" + "1" * 32
+        replacement_id = "benchmark-" + "2" * 32
+        payload_response = self.client.post("/benchmark/run", json=self.body, headers=self.headers)
+        self.assertEqual(payload_response.status_code, 202)
+
+        # Reset the fake queue to model a terminal stale job already recorded in Redis.
+        self.queue.jobs.clear()
+        from benchmark_routes import _fingerprint
+        lock_key = f"editdna:benchmark:active:{_fingerprint(self.body)}"
+        self.queue.connection.values[lock_key] = stale_id
+        self.queue.jobs[stale_id] = FakeJob(stale_id, status="finished")
+        self.queue.jobs[replacement_id] = FakeJob(replacement_id, status="queued")
+        self.queue.connection.before_eval = lambda connection, key: connection.values.__setitem__(key, replacement_id)
+
+        response = self.client.post("/benchmark/run", json=self.body, headers=self.headers)
+        self.assertEqual(response.status_code, 202)
+        self.assertTrue(response.json()["duplicate"])
+        self.assertEqual(response.json()["job_id"], replacement_id)
+        self.assertEqual(self.queue.connection.values[lock_key], replacement_id)
 
     def test_invalid_prefix_and_json_are_rejected(self):
         invalid = dict(self.body)
